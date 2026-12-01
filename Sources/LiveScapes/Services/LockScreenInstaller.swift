@@ -55,17 +55,34 @@ enum LockScreenInstaller {
         let assetID = item.id.uppercased()
 
         // 1. Copy, convert, or extend short clips (< 120s) into com.apple.wallpaper/aerials/videos/<assetID>.mov
+        // Skip re-exporting if the installed .mov is already present and at least as new as the source file.
         let destVideoURL = videosDir.appendingPathComponent("\(assetID).mov")
-        if fm.fileExists(atPath: destVideoURL.path) {
-            try fm.removeItem(at: destVideoURL)
-        }
-        let durationSeconds = try await videoDurationSeconds(url: localVideoURL)
-        if durationSeconds > 0 && durationSeconds < 120 {
-            try await extendAndExportMOV(sourceURL: localVideoURL, destinationURL: destVideoURL, targetDuration: 180)
-        } else if localVideoURL.pathExtension.lowercased() == "mov" {
-            try fm.copyItem(at: localVideoURL, to: destVideoURL)
-        } else {
-            try await convertToMOV(sourceURL: localVideoURL, destinationURL: destVideoURL)
+        let shouldReuseExistingVideo: Bool = {
+            guard fm.fileExists(atPath: destVideoURL.path),
+                  let destAttrs = try? fm.attributesOfItem(atPath: destVideoURL.path),
+                  let destSize = destAttrs[.size] as? NSNumber, destSize.int64Value > 0 else {
+                return false
+            }
+            if let srcAttrs = try? fm.attributesOfItem(atPath: localVideoURL.path),
+               let srcDate = srcAttrs[.modificationDate] as? Date,
+               let destDate = destAttrs[.modificationDate] as? Date {
+                return destDate >= srcDate
+            }
+            return true
+        }()
+
+        if !shouldReuseExistingVideo {
+            if fm.fileExists(atPath: destVideoURL.path) {
+                try fm.removeItem(at: destVideoURL)
+            }
+            let durationSeconds = try await videoDurationSeconds(url: localVideoURL)
+            if durationSeconds > 0 && durationSeconds < 120 {
+                try await extendAndExportMOV(sourceURL: localVideoURL, destinationURL: destVideoURL, targetDuration: 180)
+            } else if localVideoURL.pathExtension.lowercased() == "mov" {
+                try fm.copyItem(at: localVideoURL, to: destVideoURL)
+            } else {
+                try await convertToMOV(sourceURL: localVideoURL, destinationURL: destVideoURL)
+            }
         }
 
         // 2. Ensure PNG thumbnail exists in com.apple.wallpaper/aerials/thumbnails/<assetID>.png
@@ -79,19 +96,121 @@ enum LockScreenInstaller {
         }
 
         // 3. Ensure entries.json exists and register custom/web asset if needed
+        let needsRegistration = item.isCustom || item.source == .externalFeed
         try ensureEntriesJSONAndRegisterIfNeeded(
             assetID: assetID,
             title: item.title,
-            needsRegistration: item.isCustom || item.source == .externalFeed,
+            needsRegistration: needsRegistration,
             videoURL: destVideoURL,
             thumbURL: destThumbURL
         )
 
-        // 4. Update Store/Index.plist
+        // 4. Update Store/Index.plist and restart WallpaperAgent
         try updateIndexPlist(assetID: assetID, target: target)
-
-        // 5. Restart WallpaperAgent so macOS applies the change immediately
         restartWallpaperAgent()
+
+        // 5. Guard against WallpaperAgent flushing stale in-memory state while restarting
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        if !isAssetActiveAndRegistered(assetID: assetID, target: target) {
+            try ensureEntriesJSONAndRegisterIfNeeded(
+                assetID: assetID,
+                title: item.title,
+                needsRegistration: needsRegistration,
+                videoURL: destVideoURL,
+                thumbURL: destThumbURL
+            )
+            try updateIndexPlist(assetID: assetID, target: target)
+            restartWallpaperAgent()
+        }
+    }
+
+    /// Returns true if the video file exists, the asset is present in entries.json,
+    /// and Store/Index.plist actively points to `assetID` without conflicting display/space overrides.
+    static func isAssetActiveAndRegistered(assetID rawID: String, target: OfficialApplyTarget) -> Bool {
+        let assetID = rawID.uppercased()
+        let fm = FileManager.default
+
+        let destVideoURL = videosDir.appendingPathComponent("\(assetID).mov")
+        guard fm.fileExists(atPath: destVideoURL.path),
+              let attrs = try? fm.attributesOfItem(atPath: destVideoURL.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value > 0 else {
+            return false
+        }
+
+        guard let entriesData = try? Data(contentsOf: entriesJSONURL),
+              let root = try? JSONSerialization.jsonObject(with: entriesData) as? [String: Any],
+              let assets = root["assets"] as? [[String: Any]],
+              assets.contains(where: { ($0["id"] as? String)?.uppercased() == assetID }) else {
+            return false
+        }
+
+        guard let plistData = try? Data(contentsOf: indexPlistURL),
+              let plistDict = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
+            return false
+        }
+
+        // If macOS created per-display or per-space overrides that don't match our assetID, treat as drifted.
+        if let displays = plistDict["Displays"] as? [String: Any], !displays.isEmpty {
+            for case let displaySection as [String: Any] in displays.values {
+                if !sectionMatches(displaySection, assetID: assetID, target: target) {
+                    return false
+                }
+            }
+        }
+        if let spaces = plistDict["Spaces"] as? [String: Any], !spaces.isEmpty {
+            for case let spaceDict as [String: Any] in spaces.values {
+                if let defaultSection = spaceDict["Default"] as? [String: Any],
+                   !sectionMatches(defaultSection, assetID: assetID, target: target) {
+                    return false
+                }
+                if let spaceDisplays = spaceDict["Displays"] as? [String: Any] {
+                    for case let displaySection as [String: Any] in spaceDisplays.values {
+                        if !sectionMatches(displaySection, assetID: assetID, target: target) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+
+        guard let allSpaces = plistDict["AllSpacesAndDisplays"] as? [String: Any] else {
+            return false
+        }
+        return sectionMatches(allSpaces, assetID: assetID, target: target)
+    }
+
+    private static func sectionMatches(_ section: [String: Any], assetID: String, target: OfficialApplyTarget) -> Bool {
+        switch target {
+        case .both:
+            if let linkedID = extractAssetID(from: section["Linked"] as? [String: Any]) {
+                return linkedID == assetID
+            }
+            let desktopID = extractAssetID(from: section["Desktop"] as? [String: Any])
+            let idleID = extractAssetID(from: section["Idle"] as? [String: Any])
+            return desktopID == assetID && idleID == assetID
+        case .desktop:
+            let desktopID = extractAssetID(from: section["Desktop"] as? [String: Any])
+                ?? extractAssetID(from: section["Linked"] as? [String: Any])
+            return desktopID == assetID
+        case .lockScreen:
+            let idleID = extractAssetID(from: section["Idle"] as? [String: Any])
+                ?? extractAssetID(from: section["Linked"] as? [String: Any])
+            return idleID == assetID
+        }
+    }
+
+    private static func extractAssetID(from contentEntry: [String: Any]?) -> String? {
+        guard let content = contentEntry?["Content"] as? [String: Any],
+              let choices = content["Choices"] as? [[String: Any]],
+              let first = choices.first,
+              (first["Provider"] as? String) == "com.apple.wallpaper.choice.aerials",
+              let configData = first["Configuration"] as? Data,
+              let config = try? PropertyListSerialization.propertyList(from: configData, options: [], format: nil) as? [String: Any],
+              let id = config["assetID"] as? String else {
+            return nil
+        }
+        return id.uppercased()
     }
 
     private static func ensureEntriesJSONAndRegisterIfNeeded(

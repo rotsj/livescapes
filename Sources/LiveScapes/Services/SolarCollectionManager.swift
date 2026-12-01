@@ -54,9 +54,12 @@ final class SolarCollectionManager: ObservableObject {
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var unlockObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private weak var downloader: VideoDownloader?
     private weak var desktopManager: DesktopWallpaperManager?
     private var useContinuousOverlay: Bool = false
+    private var isConfigured: Bool = false
+    private var isApplying: Bool = false
 
     private static var configURL: URL {
         AppPaths.appSupportDirectory.appendingPathComponent("solar_collection.json")
@@ -71,6 +74,8 @@ final class SolarCollectionManager: ObservableObject {
     func configure(downloader: VideoDownloader, desktopManager: DesktopWallpaperManager) {
         self.downloader = downloader
         self.desktopManager = desktopManager
+        guard !isConfigured else { return }
+        isConfigured = true
         if config.isEnabled {
             startMonitoring()
         }
@@ -226,8 +231,18 @@ final class SolarCollectionManager: ObservableObject {
             }
         }
 
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                await self?.evaluateAndApplyIfNeeded(force: false)
+            }
+        }
+
         Task {
-            await evaluateAndApplyIfNeeded(force: true)
+            await evaluateAndApplyIfNeeded(force: false)
         }
     }
 
@@ -242,6 +257,10 @@ final class SolarCollectionManager: ObservableObject {
             DistributedNotificationCenter.default().removeObserver(unlockObserver)
             self.unlockObserver = nil
         }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         config.isEnabled = false
     }
 
@@ -252,17 +271,26 @@ final class SolarCollectionManager: ObservableObject {
 
     func evaluateAndApplyIfNeeded(force: Bool) async {
         refreshPosition()
-        guard config.isEnabled else { return }
+        guard config.isEnabled, !isApplying else { return }
 
         let phase = currentPosition.phase
+        guard let targetItem = resolvedItem(for: phase) else { return }
+
         if !force && config.lastAppliedPhase == phase {
-            return
+            // Auto-heal if macOS overwrote entries.json or reset Store/Index.plist
+            if LockScreenInstaller.isAssetActiveAndRegistered(assetID: targetItem.id, target: .both) {
+                return
+            }
         }
 
         await applyCurrentPhase()
     }
 
     private func applyCurrentPhase() async {
+        guard !isApplying else { return }
+        isApplying = true
+        defer { isApplying = false }
+
         let phase = currentPosition.phase
         guard let targetItem = resolvedItem(for: phase),
               let downloader else {

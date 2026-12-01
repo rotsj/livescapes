@@ -8,13 +8,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+@MainActor
 struct LiveScapesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var desktopManager = DesktopWallpaperManager()
+    @StateObject private var desktopManager: DesktopWallpaperManager
     @StateObject private var localStore = LocalLibraryStore()
-    @StateObject private var downloader = VideoDownloader()
-    @StateObject private var solarManager = SolarCollectionManager()
+    @StateObject private var downloader: VideoDownloader
+    @StateObject private var solarManager: SolarCollectionManager
     @StateObject private var feedStore = FeedStore()
+
+    init() {
+        let desktop = DesktopWallpaperManager()
+        let dl = VideoDownloader()
+        let solar = SolarCollectionManager()
+        solar.setContinuousOverlay(UserDefaults.standard.bool(forKey: "useContinuousDesktopOverlay"))
+        solar.configure(downloader: dl, desktopManager: desktop)
+        _desktopManager = StateObject(wrappedValue: desktop)
+        _downloader = StateObject(wrappedValue: dl)
+        _solarManager = StateObject(wrappedValue: solar)
+    }
 
     var body: some Scene {
         WindowGroup("LiveScapes", id: "main") {
