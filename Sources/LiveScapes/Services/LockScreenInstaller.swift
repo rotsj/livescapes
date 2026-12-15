@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import VideoToolbox
 
 enum OfficialApplyTarget {
     case desktop
@@ -37,6 +38,8 @@ enum LockScreenInstaller {
         manifestDir.appendingPathComponent("entries.json")
     }
 
+    private static let systemEntriesPath = "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/Resources/entries.json"
+
     private static var indexPlistURL: URL {
         wallpaperSupportRoot.appendingPathComponent("Store/Index.plist")
     }
@@ -54,13 +57,14 @@ enum LockScreenInstaller {
 
         let assetID = item.id.uppercased()
 
-        // 1. Copy, convert, or extend short clips (< 120s) into com.apple.wallpaper/aerials/videos/<assetID>.mov
-        // Skip re-exporting if the installed .mov is already present and at least as new as the source file.
+        // 1. Copy, convert, or extend short clips (< 120s) with HEVC tscl/tsas temporal layers into com.apple.wallpaper/aerials/videos/<assetID>.mov
+        // Skip re-exporting if the installed .mov already has tscl/tsas layers and is at least as new as the source file.
         let destVideoURL = videosDir.appendingPathComponent("\(assetID).mov")
         let shouldReuseExistingVideo: Bool = {
             guard fm.fileExists(atPath: destVideoURL.path),
                   let destAttrs = try? fm.attributesOfItem(atPath: destVideoURL.path),
-                  let destSize = destAttrs[.size] as? NSNumber, destSize.int64Value > 0 else {
+                  let destSize = destAttrs[.size] as? NSNumber, destSize.int64Value > 0,
+                  hasTemporalScalabilityLayers(url: destVideoURL) else {
                 return false
             }
             if let srcAttrs = try? fm.attributesOfItem(atPath: localVideoURL.path),
@@ -75,14 +79,7 @@ enum LockScreenInstaller {
             if fm.fileExists(atPath: destVideoURL.path) {
                 try fm.removeItem(at: destVideoURL)
             }
-            let durationSeconds = try await videoDurationSeconds(url: localVideoURL)
-            if durationSeconds > 0 && durationSeconds < 120 {
-                try await extendAndExportMOV(sourceURL: localVideoURL, destinationURL: destVideoURL, targetDuration: 180)
-            } else if localVideoURL.pathExtension.lowercased() == "mov" {
-                try fm.copyItem(at: localVideoURL, to: destVideoURL)
-            } else {
-                try await convertToMOV(sourceURL: localVideoURL, destinationURL: destVideoURL)
-            }
+            try await installTemporalVideo(sourceURL: localVideoURL, destinationURL: destVideoURL)
         }
 
         // 2. Ensure PNG thumbnail exists in com.apple.wallpaper/aerials/thumbnails/<assetID>.png
@@ -138,10 +135,14 @@ enum LockScreenInstaller {
             return false
         }
 
-        guard let entriesData = try? Data(contentsOf: entriesJSONURL),
-              let root = try? JSONSerialization.jsonObject(with: entriesData) as? [String: Any],
+        guard let root = readJSONDict(at: entriesJSONURL),
               let assets = root["assets"] as? [[String: Any]],
               assets.contains(where: { ($0["id"] as? String)?.uppercased() == assetID }) else {
+            return false
+        }
+        if let sysManifest = readJSONDict(at: URL(fileURLWithPath: systemEntriesPath)),
+           let sysVersion = sysManifest["version"] as? Int,
+           (root["version"] as? Int ?? 0) < sysVersion {
             return false
         }
 
@@ -213,6 +214,14 @@ enum LockScreenInstaller {
         return id.uppercased()
     }
 
+    private static func readJSONDict(at url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
     private static func ensureEntriesJSONAndRegisterIfNeeded(
         assetID: String,
         title: String,
@@ -221,25 +230,54 @@ enum LockScreenInstaller {
         thumbURL: URL
     ) throws {
         let fm = FileManager.default
-        if !fm.fileExists(atPath: entriesJSONURL.path) {
-            let systemEntries = "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/Resources/entries.json"
-            if fm.fileExists(atPath: systemEntries) {
-                try fm.copyItem(atPath: systemEntries, toPath: entriesJSONURL.path)
-            } else {
-                let empty: [String: Any] = ["version": 1, "categories": [], "assets": []]
-                let data = try JSONSerialization.data(withJSONObject: empty, options: [.prettyPrinted])
-                try data.write(to: entriesJSONURL, options: .atomic)
+        let systemRoot = readJSONDict(at: URL(fileURLWithPath: systemEntriesPath))
+        let systemVersion = systemRoot?["version"] as? Int
+        let existingRoot = readJSONDict(at: entriesJSONURL)
+        let existingVersion = existingRoot?["version"] as? Int
+
+        let needsManifestUpgrade = existingRoot == nil
+            || (systemVersion != nil && (existingVersion ?? 0) < systemVersion!)
+
+        if fm.fileExists(atPath: entriesJSONURL.path) {
+            let backupURL = entriesJSONURL.appendingPathExtension("bak")
+            if !fm.fileExists(atPath: backupURL.path) {
+                try? fm.copyItem(at: entriesJSONURL, to: backupURL)
             }
         }
 
-        // One-time backup
-        let backupURL = entriesJSONURL.appendingPathExtension("bak")
-        if !fm.fileExists(atPath: backupURL.path) {
-            try? fm.copyItem(at: entriesJSONURL, to: backupURL)
-        }
+        var root: [String: Any]
+        if needsManifestUpgrade {
+            root = systemRoot ?? ["version": systemVersion ?? 3, "categories": [], "assets": []]
 
-        let data = try Data(contentsOf: entriesJSONURL)
-        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            // Preserve any previously registered LiveScapes custom category & assets when upgrading from an older macOS manifest version.
+            if let oldRoot = existingRoot {
+                let oldCategories = oldRoot["categories"] as? [[String: Any]] ?? []
+                let preservedCategories = oldCategories.filter { ($0["id"] as? String) == customCategoryID }
+                if !preservedCategories.isEmpty {
+                    var newCategories = root["categories"] as? [[String: Any]] ?? []
+                    newCategories.removeAll { ($0["id"] as? String) == customCategoryID }
+                    newCategories.insert(contentsOf: preservedCategories, at: 0)
+                    root["categories"] = newCategories
+                }
+
+                let oldAssets = oldRoot["assets"] as? [[String: Any]] ?? []
+                let preservedAssets = oldAssets.filter {
+                    ($0["categories"] as? [String])?.contains(customCategoryID) == true
+                }
+                if !preservedAssets.isEmpty {
+                    var newAssets = root["assets"] as? [[String: Any]] ?? []
+                    let preservedIDs = Set(preservedAssets.compactMap { ($0["id"] as? String)?.uppercased() })
+                    newAssets.removeAll {
+                        guard let id = ($0["id"] as? String)?.uppercased() else { return false }
+                        return preservedIDs.contains(id)
+                    }
+                    newAssets.append(contentsOf: preservedAssets)
+                    root["assets"] = newAssets
+                }
+            }
+        } else if let existingRoot {
+            root = existingRoot
+        } else {
             throw NSError(domain: "LiveScapes", code: 20, userInfo: [NSLocalizedDescriptionKey: "Invalid entries.json format."])
         }
 
@@ -247,6 +285,10 @@ enum LockScreenInstaller {
         let alreadyInManifest = assets.contains { ($0["id"] as? String)?.uppercased() == assetID }
 
         if !needsRegistration && alreadyInManifest {
+            if needsManifestUpgrade {
+                let updatedData = try JSONSerialization.data(withJSONObject: root, options: [])
+                try updatedData.write(to: entriesJSONURL, options: .atomic)
+            }
             return
         }
 
@@ -393,6 +435,180 @@ enum LockScreenInstaller {
         task.waitUntilExit()
     }
 
+    /// Scans top-level QuickTime boxes and returns true if the moov atom contains both `tscl` and `tsas`
+    /// temporal scalability sample groups required by macOS WallpaperExtensionKit for smooth unlock ramp-down.
+    private static func hasTemporalScalabilityLayers(url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        var offset: UInt64 = 0
+        let tscl = Data("tscl".utf8)
+        let tsas = Data("tsas".utf8)
+
+        while offset + 8 <= fileSize {
+            do {
+                try handle.seek(toOffset: offset)
+                guard let header = try handle.read(upToCount: 8), header.count == 8 else { break }
+                let size32 = header.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+                let boxType = String(bytes: header[4..<8], encoding: .isoLatin1) ?? ""
+                var boxSize = UInt64(size32)
+                var headerSize: UInt64 = 8
+
+                if size32 == 1 {
+                    guard let ext = try handle.read(upToCount: 8), ext.count == 8 else { break }
+                    boxSize = ext.withUnsafeBytes { $0.load(as: UInt64.self).bigEndian }
+                    headerSize = 16
+                } else if size32 == 0 {
+                    boxSize = fileSize - offset
+                }
+
+                guard boxSize >= headerSize, offset + boxSize <= fileSize else { break }
+
+                if boxType == "moov" {
+                    let payloadSize = Int(min(boxSize - headerSize, 32 * 1024 * 1024))
+                    guard let moovData = try handle.read(upToCount: payloadSize) else { return false }
+                    return moovData.range(of: tscl) != nil && moovData.range(of: tsas) != nil
+                }
+                offset += boxSize
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func installTemporalVideo(sourceURL: URL, destinationURL: URL) async throws {
+        let fm = FileManager.default
+        let durationSeconds = try await videoDurationSeconds(url: sourceURL)
+        let sourceHasTSCL = hasTemporalScalabilityLayers(url: sourceURL)
+
+        if sourceHasTSCL {
+            if durationSeconds > 0 && durationSeconds < 120 {
+                try await extendAndExportMOV(sourceURL: sourceURL, destinationURL: destinationURL, targetDuration: 180)
+            } else if sourceURL.pathExtension.lowercased() == "mov" {
+                try fm.copyItem(at: sourceURL, to: destinationURL)
+            } else {
+                try await convertToMOV(sourceURL: sourceURL, destinationURL: destinationURL)
+            }
+            return
+        }
+
+        if durationSeconds > 0 && durationSeconds < 120 {
+            let tempSingleURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LiveScapes-tscl-\(UUID().uuidString).mov")
+            defer { try? fm.removeItem(at: tempSingleURL) }
+            try await encodeTemporalHEVC(sourceURL: sourceURL, destinationURL: tempSingleURL)
+            try await extendAndExportMOV(sourceURL: tempSingleURL, destinationURL: destinationURL, targetDuration: 180)
+        } else {
+            try await encodeTemporalHEVC(sourceURL: sourceURL, destinationURL: destinationURL)
+        }
+    }
+
+    /// Re-encodes a single clip as Closed-GOP HEVC with `tscl`/`tsas` temporal sub-layers using VideoToolbox
+    /// so macOS WallpaperExtensionKit ramps up/down cleanly without VideoSampleReadingErrors Code=4.
+    private static func encodeTemporalHEVC(sourceURL: URL, destinationURL: URL) async throws {
+        try? FileManager.default.removeItem(at: destinationURL)
+
+        let asset = AVURLAsset(url: sourceURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        guard let track = videoTracks.first else {
+            try await convertToMOV(sourceURL: sourceURL, destinationURL: destinationURL)
+            return
+        }
+
+        let naturalSize = try await track.load(.naturalSize)
+        let preferredTransform = try await track.load(.preferredTransform)
+        let nominalFPS = Double(try await track.load(.nominalFrameRate))
+        let fps = nominalFPS > 1.0 ? nominalFPS : 30.0
+
+        // Keep base temporal layer >= 15fps (on 30fps+ clips) to avoid choppy ramp-up stutter on Lock Screen,
+        // while still generating `tscl`/`tsas` temporal scalability layers for smooth unlock ramp-down.
+        let baseLayerFPS: Double = fps >= 60.0 ? max(15.0, fps / 4.0) : max(10.0, fps / 2.0)
+
+        let width = max(2, Int(abs(naturalSize.width)) & ~1)
+        let height = max(2, Int(abs(naturalSize.height)) & ~1)
+        let targetBitRate = (width * height >= 3_840 * 2_000) ? 25_000_000 : 14_000_000
+
+        let reader = try AVAssetReader(asset: asset)
+        let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ])
+        readerOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(readerOutput) else {
+            try await convertToMOV(sourceURL: sourceURL, destinationURL: destinationURL)
+            return
+        }
+        reader.add(readerOutput)
+
+        let writer = try AVAssetWriter(outputURL: destinationURL, fileType: .mov)
+        let compressionProps: [String: Any] = [
+            kVTCompressionPropertyKey_AllowOpenGOP as String: false,
+            kVTCompressionPropertyKey_BaseLayerFrameRate as String: baseLayerFPS,
+            AVVideoExpectedSourceFrameRateKey: fps,
+            AVVideoAverageBitRateKey: targetBitRate
+        ]
+        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: compressionProps
+        ])
+        writerInput.expectsMediaDataInRealTime = false
+        writerInput.transform = preferredTransform
+        guard writer.canAdd(writerInput) else {
+            try await convertToMOV(sourceURL: sourceURL, destinationURL: destinationURL)
+            return
+        }
+        writer.add(writerInput)
+
+        guard reader.startReading() else {
+            throw reader.error ?? NSError(domain: "LiveScapes", code: 26, userInfo: [NSLocalizedDescriptionKey: "Failed to start reading video."])
+        }
+        guard writer.startWriting() else {
+            throw writer.error ?? NSError(domain: "LiveScapes", code: 27, userInfo: [NSLocalizedDescriptionKey: "Failed to start writing HEVC video."])
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let pumpQueue = DispatchQueue(label: "com.local.LiveScapes.temporalEncode", qos: .userInitiated)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            var resumed = false
+            writerInput.requestMediaDataWhenReady(on: pumpQueue) {
+                while writerInput.isReadyForMoreMediaData {
+                    if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                        if !writerInput.append(sampleBuffer) {
+                            reader.cancelReading()
+                            writerInput.markAsFinished()
+                            if !resumed {
+                                resumed = true
+                                let err = writer.error ?? NSError(domain: "LiveScapes", code: 28, userInfo: [NSLocalizedDescriptionKey: "Failed appending video frame."])
+                                continuation.resume(throwing: err)
+                            }
+                            return
+                        }
+                    } else {
+                        writerInput.markAsFinished()
+                        if !resumed {
+                            resumed = true
+                            if reader.status == .failed {
+                                let err = reader.error ?? NSError(domain: "LiveScapes", code: 29, userInfo: [NSLocalizedDescriptionKey: "Video reader failed during temporal HEVC encode."])
+                                continuation.resume(throwing: err)
+                            } else {
+                                continuation.resume()
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+        }
+
+        await writer.finishWriting()
+        if writer.status != .completed {
+            throw writer.error ?? NSError(domain: "LiveScapes", code: 30, userInfo: [NSLocalizedDescriptionKey: "Temporal HEVC export did not complete."])
+        }
+    }
+
     private static func generateThumbnail(for videoURL: URL, savingTo thumbURL: URL) async throws {
         let asset = AVURLAsset(url: videoURL)
         let generator = AVAssetImageGenerator(asset: asset)
@@ -416,19 +632,11 @@ enum LockScreenInstaller {
 
     private static func convertToMOV(sourceURL: URL, destinationURL: URL) async throws {
         let asset = AVURLAsset(url: sourceURL)
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough)
-                ?? AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
-            throw NSError(domain: "LiveScapes", code: 22, userInfo: [NSLocalizedDescriptionKey: "Could not create AVAssetExportSession."])
-        }
-        session.outputURL = destinationURL
-        session.outputFileType = .mov
-        await session.export()
-        if let error = session.error {
-            throw error
-        }
-        guard session.status == .completed else {
-            throw NSError(domain: "LiveScapes", code: 23, userInfo: [NSLocalizedDescriptionKey: "MOV export did not complete."])
-        }
+        try await exportMOV(
+            asset: asset,
+            destinationURL: destinationURL,
+            presets: [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        )
     }
 
     private static func videoDurationSeconds(url: URL) async throws -> Double {
@@ -478,11 +686,18 @@ enum LockScreenInstaller {
             insertTime = CMTimeAdd(insertTime, trackDuration)
         }
 
-        try await exportMOV(asset: composition, destinationURL: destinationURL)
+        try await exportMOV(
+            asset: composition,
+            destinationURL: destinationURL,
+            presets: [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        )
     }
 
-    private static func exportMOV(asset: AVAsset, destinationURL: URL) async throws {
-        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+    private static func exportMOV(
+        asset: AVAsset,
+        destinationURL: URL,
+        presets: [String] = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+    ) async throws {
         var lastError: Error?
 
         for preset in presets {

@@ -6,10 +6,25 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag (e.g. v1.0.0; defaults to latest)'
+      bump:
+        description: 'Version bump (used when tag is left blank)'
+        type: choice
         required: false
-        default: 'latest'
+        default: 'patch'
+        options:
+          - patch
+          - minor
+          - major
+      tag:
+        description: 'Optional explicit release tag (e.g. v1.1.0); leave blank to auto-bump'
+        type: string
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark as prerelease'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -21,11 +36,62 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Determine Release Tag
+        id: release_tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_BUMP: ${{ github.event.inputs.bump }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            PRERELEASE="false"
+          else
+            if [ -n "${INPUT_TAG}" ]; then
+              TAG="${INPUT_TAG}"
+              VERSION="${TAG#v}"
+            else
+              LATEST_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+              if [ -z "${LATEST_TAG}" ]; then
+                LATEST_TAG="v1.0.5"
+              fi
+              IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST_TAG#v}"
+              case "${INPUT_BUMP:-patch}" in
+                major)
+                  MAJOR=$((MAJOR + 1))
+                  MINOR=0
+                  PATCH=0
+                  ;;
+                minor)
+                  MINOR=$((MINOR + 1))
+                  PATCH=0
+                  ;;
+                *)
+                  PATCH=$((PATCH + 1))
+                  ;;
+              esac
+              VERSION="${MAJOR}.${MINOR}.${PATCH}"
+              TAG="v${VERSION}"
+            fi
+            PRERELEASE="${INPUT_PRERELEASE:-false}"
+          fi
+          echo "Resolved release tag: ${TAG} (version: ${VERSION}, prerelease: ${PRERELEASE})"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
 
       - name: Build Universal LiveScapes.app
+        env:
+          APP_VERSION: ${{ steps.release_tag.outputs.version }}
+          APP_BUILD: ${{ github.run_number }}
         run: |
           chmod +x scripts/build_app.sh
           ./scripts/build_app.sh --universal
@@ -41,25 +107,14 @@ jobs:
           ditto -c -k --keepParent build/LiveScapes.app dist/LiveScapes-macOS-universal.zip
           hdiutil create -volname "LiveScapes" -srcfolder build/LiveScapes.app -ov -format UDZO dist/LiveScapes-macOS-universal.dmg
 
-      - name: Determine Release Tag
-        id: release_tag
-        run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${{ github.event.inputs.tag }}"
-            if [ -z "$TAG" ]; then TAG="latest"; fi
-            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: LiveScapes ${{ steps.release_tag.outputs.tag }}
           prerelease: ${{ steps.release_tag.outputs.prerelease }}
+          make_latest: ${{ steps.release_tag.outputs.prerelease == 'false' && 'true' || 'false' }}
           generate_release_notes: true
           files: |
             dist/LiveScapes-macOS-universal.zip

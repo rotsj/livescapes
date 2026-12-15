@@ -6,7 +6,7 @@ A native macOS live wallpaper manager (macOS 14.0+) built with SwiftUI, AppKit, 
 
 ## Features
 
-- **Official Desktop & Lock Screen Live Wallpapers**: Registers and applies `.mov` / `.mp4` videos through macOS `WallpaperAgent` (`com.apple.wallpaper`) so they animate natively on both your Desktop and Lock Screen. Short clips (< 120s) are automatically extended so Lock Screen playback loops smoothly.
+- **Official Desktop & Lock Screen Live Wallpapers**: Registers and applies `.mov` / `.mp4` videos through macOS `WallpaperAgent` (`com.apple.wallpaper`) so they behave natively as macOS Aerials on your Desktop and Lock Screen. Custom videos are automatically encoded once with Closed-GOP HEVC temporal sub-layers (`tscl`/`tsas`) for clean unlock ramp-down, and short clips (< 120s) are extended so Lock Screen playback loops smoothly.
 - **Continuous Desktop Loop (Optional)**: Toggle an `NSWindow` + `AVPlayerLooper` overlay to continuously loop videos on the Desktop while unlocked.
 - **My Live Wallpapers**: Import local `.mov` or `.mp4` files (or save wallpapers from feeds locally) with automatic `.mov` conversion and thumbnail generation.
 - **Apple 4K Aerials**: Browse and apply macOS's built-in 4K Aerials catalog grouped by category.
@@ -48,6 +48,11 @@ A native macOS live wallpaper manager (macOS 14.0+) built with SwiftUI, AppKit, 
 2. Assign wallpapers from **My Live Wallpapers** to **Morning**, **Day**, **Evening**, and **Night**.
 3. Save multiple named configurations using **New**, **Duplicate**, **Rename**, and **Delete**, and switch/apply them with one click.
 4. Enable **Auto-Rotate Live Wallpapers by Solar Position** (or click **Apply Live Now**) to install the active solar phase's animated wallpaper to both Desktop & Lock Screen.
+
+### Native macOS Aerial Behavior
+- **Lock Screen Animation & Unlock Ramp-Down**: Just like Apple's built-in Aerials, native macOS Aerial wallpapers animate on the **Lock Screen / Screen Saver** and then smoothly slow down to a **still frame** on the Desktop once you unlock your Mac.
+- **One-Time Temporal HEVC Preparation**: The first time you apply a custom video, LiveScapes encodes it with Closed-GOP HEVC temporal scalability layers (`tscl`/`tsas`) so macOS can ramp playback down cleanly on unlock without flashing black. The prepared `.mov` is cached in `~/Library/Application Support/com.apple.wallpaper/aerials/videos/` so future applies and solar phase switches are instant.
+- **Continuous Desktop Animation**: If you want your Desktop wallpaper to keep looping continuously while unlocked, toggle **Continuous Loop Mode** on in LiveScapes and keep the app running in the menu bar.
 
 ---
 
